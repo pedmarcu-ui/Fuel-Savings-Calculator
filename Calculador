@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Car Comparator v3.10 (Tkinter, English UI) — Dark theme + Logo placements
+- Keeps using RESIDENTIAL electricity price only from EN index page.
+- Dark theme via sv_ttk if available (graceful fallback otherwise).
+- Removed charts. Added company logo in header, selectors, matrix title bar and actions bar.
+- Non-blocking price loading with a Progressbar.
+"""
+from __future__ import annotations
+import os
+import re
+import json
+import logging
+import unicodedata
+from datetime import datetime, timedelta
+import threading
+import requests
+from bs4 import BeautifulSoup
+import pandas as pd
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+try:
+    import openpyxl  # noqa: F401
+except Exception:
+    pass
+# NEW: PIL for logo support
+try:
+    from PIL import Image, ImageTk
+except Exception:
+    Image = None
+    ImageTk = None
+
+APP_NAME = "Car Comparator v3.10"
+DEFAULT_DB_CANDIDATES = [
+    "bbddmodelos_adaptado.csv",
+    "bbddmodelos_adaptado.xlsx",
+    "coches_wltp.csv",
+]
+CACHE_FILE = "price_cache.json"
+LOG_FILE = "car_comparator.log"
+logging.basicConfig(
+    filename=LOG_FILE,
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+# ---------------- Utils ----------------
+def normalize_ws(text: str) -> str:
+    if text is None:
+        return ""
+    t = unicodedata.normalize("NFKC", str(text)).replace("\xa0", " ")
+    return re.sub(r"\s+", " ", t).strip()
+
+def strip_accents_lower(s: str) -> str:
+    s = normalize_ws(s)
+    s = unicodedata.normalize('NFKD', s)
+    s = ''.join(c for c in s if not unicodedata.combining(c))
+    return s.lower()
+GPP_BASE = "https://www.globalpetrolprices.com"
+ELECTRICITY_INDEX_URLS = [f"{GPP_BASE}/electricity_prices/"]  # EN-only per user preference
+
+def _session():
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Referer": GPP_BASE + "/",
+        "DNT": "1",
+    })
+    return s
+# ---------------- Cache ----------------
+def _load_cache():
+    if os.path.exists(CACHE_FILE):
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def _save_cache(cache: dict):
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.warning("Could not save cache: %s", e)
+# --------------- Countries list ---------------
+COUNTRIES_EN = [
+    "Afghanistan","Albania","Algeria","Andorra","Angola","Antigua and Barbuda","Argentina","Armenia","Australia","Austria","Azerbaijan",
+    "Bahamas","Bahrain","Bangladesh","Barbados","Belarus","Belgium","Belize","Benin","Bhutan","Bolivia","Bosnia and Herzegovina","Botswana","Brazil","Brunei","Bulgaria","Burkina Faso","Burundi",
+    "Cabo Verde","Cambodia","Cameroon","Canada","Central African Republic","Chad","Chile","China","Colombia","Comoros","Congo","Congo, Democratic Republic of the","Costa Rica","Cote d'Ivoire","Croatia","Cuba","Cyprus","Czech Republic",
+    "Denmark","Djibouti","Dominica","Dominican Republic",
+    "Ecuador","Egypt","El Salvador","Equatorial Guinea","Eritrea","Estonia","Eswatini","Ethiopia",
+    "Fiji","Finland","France",
+    "Gabon","Gambia","Georgia","Germany","Ghana","Greece","Grenada","Guatemala","Guinea","Guinea-Bissau","Guyana",
+    "Haiti","Honduras","Hungary",
+    "Iceland","India","Indonesia","Iran","Iraq","Ireland","Israel","Italy",
+    "Jamaica","Japan","Jordan",
+    "Kazakhstan","Kenya","Kiribati","Kuwait","Kyrgyzstan",
+    "Laos","Latvia","Lebanon","Lesotho","Liberia","Libya","Liechtenstein","Lithuania","Luxembourg",
+    "Madagascar","Malawi","Malaysia","Maldives","Mali","Malta","Mauritania","Mauritius","Mexico","Moldova","Mongolia","Montenegro","Morocco","Mozambique","Myanmar","Namibia","Nepal","Netherlands","New Zealand","Nicaragua","Niger","Nigeria","North Korea","North Macedonia","Norway",
+    "Oman",
+    "Pakistan","Palau","Panama","Papua New Guinea","Paraguay","Peru","Philippines","Poland","Portugal",
+    "Qatar",
+    "Romania","Russia","Rwanda",
+    "Saint Kitts and Nevis","Saint Lucia","Saint Vincent and the Grenadines","Samoa","San Marino","Sao Tome and Principe","Saudi Arabia","Senegal","Serbia","Seychelles","Sierra Leone","Singapore","Slovakia","Slovenia","Solomon Islands","Somalia","South Africa","South Korea","South Sudan","Spain","Sri Lanka","Sudan","Suriname","Sweden","Switzerland","Syria",
+    "Taiwan","Tajikistan","Tanzania","Thailand","Timor-Leste","Togo","Tonga","Trinidad and Tobago","Tunisia","Turkey","Turkmenistan","Tuvalu",
+    "Uganda","Ukraine","United Arab Emirates","United Kingdom","United States","Uruguay","Uzbekistan",
+    "Vanuatu","Venezuela","Vietnam",
+    "Yemen","Zambia","Zimbabwe"
+]
+COUNTRY_EXCEPTIONS = {
+ "UK": "United-Kingdom",
+    "United States": "USA",
+    "United Kingdom": "United-Kingdom",
+    "United Arab Emirates": "United-Arab-Emirates",
+    "South Korea": "South-Korea",
+    "North Korea": "North-Korea",
+    "Cote d'Ivoire": "Ivory-Coast",
+    "Côte d'Ivoire": "Ivory-Coast",
+    "Congo, Democratic Republic of the": "DR-Congo",
+    "Czech Republic": "Czech-Republic",
+    "Sao Tome and Principe": "Sao-Tome-and-Principe",
+    "Timor-Leste": "East-Timor",
+    "Myanmar": "Burma",
+}
+
+def slugify_country(name: str) -> str:
+    name = name.strip()
+    if name in COUNTRY_EXCEPTIONS:
+        return COUNTRY_EXCEPTIONS[name]
+    s = unicodedata.normalize("NFKD", name)
+    s = re.sub(r"[’'`,]", "", s)
+    s = re.sub(r"\s+", "-", s)
+    return s
+# --------------- Gasoline (USD/l) ---------------
+USD_PER_L_PATTERNS = [
+    re.compile(r"USD\s*(?P<val>\d+(?:[.,]\d+)?)\s*(?:/|per)\s*lit(?:er)?", re.IGNORECASE),
+    re.compile(r"(?P<val>\d+(?:[.,]\d+)?)\s*USD\s*(?:/|per)\s*lit(?:er)?", re.IGNORECASE),
+    re.compile(r"USD\s*(?P<val>\d+(?:[.,]\d+)?)\s*per\s*L", re.IGNORECASE),
+]
+
+def extract_usd_per_l_from_text(html_text: str) -> float | None:
+    txt = normalize_ws(html_text)
+    for rx in USD_PER_L_PATTERNS:
+        m = rx.search(txt)
+        if m:
+            try:
+                return float(m.group('val').replace(',', '.'))
+            except Exception:
+                pass
+    return None
+
+def get_gasoline_usd_per_l(country: str) -> dict:
+    sess = _session()
+    slug = slugify_country(country)
+    res = {"gasoline_usd_l": None, "gasoline_source": None}
+    for url in [f"{GPP_BASE}/{slug}/gasoline_prices/",
+                f"https://es.globalpetrolprices.com/{slug}/gasoline_prices/"]:
+        try:
+            r = sess.get(url, timeout=25)
+            if r.status_code != 200:
+                continue
+            val = extract_usd_per_l_from_text(r.text)
+            if val is not None:
+                res.update({"gasoline_usd_l": val, "gasoline_source": url})
+                return res
+        except Exception as e:
+            logging.warning("Gasoline USD error %s: %s", url, e)
+    # fallback: country root page
+    try:
+        url = f"{GPP_BASE}/{slug}/"
+        r = sess.get(url, timeout=25)
+        if r.status_code == 200:
+            val = extract_usd_per_l_from_text(r.text)
+            if val is not None:
+                res.update({"gasoline_usd_l": val, "gasoline_source": url})
+    except Exception as e:
+        logging.warning("Gasoline root USD error: %s", e)
+    return res
+# --------------- Electricity (USD/kWh) ---------------
+USD_IN_CELL = re.compile(r"(?P<val>\d+(?:[.,]\d+)?)")
+RES_KEYS = {"residential", "household"}  # English-only, index page is EN
+ALIASES_EQ = {
+    "cote d'ivoire": {"ivory coast", "cote d’ivoire", "cote d ivoire", "côte d'ivoire"},
+    "united states": {"usa"},
+    "united kingdom": {"uk"},
+    "eswatini": {"swaziland"},
+    "north macedonia": {"n. maced.", "macedonia"},
+}
+
+def _match_country(cell_text: str, target_country: str) -> bool:
+    a = strip_accents_lower(cell_text)
+    b = strip_accents_lower(target_country)
+    if a == b:
+        return True
+    if b in ALIASES_EQ and a in ALIASES_EQ[b]:
+        return True
+    a2 = a.replace('&', 'and')
+    b2 = b.replace('&', 'and')
+    return a2 == b2
+
+def _parse_electricity_from_index_table(html_text: str, country: str) -> float | None:
+    """Parse the main electricity index table and return RESIDENTIAL USD/kWh for the given country."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    tables = soup.find_all("table")
+    for table in tables:
+        header_row = table.find("tr")
+        if not header_row:
+            continue
+        headers = [strip_accents_lower(th.get_text(" ", strip=True)) for th in header_row.find_all(["th","td"])]
+        if len(headers) < 2:
+            continue
+        res_idx = None
+        for i, h in enumerate(headers):
+            if any(k in h for k in RES_KEYS) and ("usd" in h or "kwh" in h or "/" in h):
+                res_idx = i
+                break
+        if res_idx is None:
+            if len(headers) >= 3:
+                res_idx = 1
+            else:
+                continue
+        for tr in table.find_all("tr")[1:]:
+            tds = tr.find_all("td")
+            if len(tds) <= res_idx:
+                continue
+            name = tds[0].get_text(" ", strip=True)
+            if _match_country(name, country):
+                val_txt = normalize_ws(tds[res_idx].get_text(" ", strip=True))
+                m = USD_IN_CELL.search(val_txt)
+                if m:
+                    try:
+                        return float(m.group('val').replace(',', '.'))
+                    except Exception:
+                        return None
+    # pandas fallback
+    try:
+        dfs = pd.read_html(html_text)
+        for df in dfs:
+            if df.shape[1] < 2:
+                continue
+            country_col = df.columns[0]
+            cols = [strip_accents_lower(str(c)) for c in df.columns]
+            res_col = None
+            for idx, c in enumerate(cols):
+                if any(k in c for k in RES_KEYS) and ("usd" in c or "kwh" in c or "/" in c):
+                    res_col = df.columns[idx]
+                    break
+            if res_col is None:
+                if df.shape[1] == 2:
+                    res_col = df.columns[1]
+                else:
+                    continue
+            mask = df[country_col].astype(str).map(lambda x: _match_country(x, country))
+            if mask.any():
+                try:
+                    val = df.loc[mask, res_col].iloc[0]
+                    return float(str(val).replace(',', '.'))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return None
+
+def get_electricity_usd_per_kwh_from_index(country: str) -> dict:
+    cache = _load_cache()
+    now = datetime.utcnow()
+    key = f"elec_idx_usd:{country}"
+    if key in cache:
+        try:
+            fresh = now - datetime.fromisoformat(cache[key]["ts"]) < timedelta(days=15)
+            if fresh and cache[key].get("electricity_usd_kwh") is not None:
+                return cache[key]
+        except Exception:
+            pass
+    sess = _session()
+    result = {"electricity_usd_kwh": None, "electricity_source": None, "ts": now.isoformat()}
+    for url in ELECTRICITY_INDEX_URLS:
+        try:
+            r = sess.get(url, timeout=30)
+            if r.status_code != 200:
+                continue
+            val = _parse_electricity_from_index_table(r.text, country)
+            if val is not None and val > 0:
+                result.update({"electricity_usd_kwh": round(float(val), 6), "electricity_source": url})
+                break
+        except Exception as e:
+            logging.warning("Electricity USD index error %s: %s", url, e)
+    if result.get("electricity_usd_kwh") is not None:
+        cache[key] = result
+        _save_cache(cache)
+    return result
+
+def get_electricity_usd_per_kwh(country: str) -> dict:
+    """Return residential electricity price (USD/kWh) strictly from EN index; cache only if value exists."""
+    cache = _load_cache()
+    now = datetime.utcnow()
+    key = f"elec_usd:{country}"
+    if key in cache:
+        try:
+            fresh = now - datetime.fromisoformat(cache[key]["ts"]) < timedelta(days=15)
+            if fresh and cache[key].get("electricity_usd_kwh") is not None:
+                return cache[key]
+        except Exception:
+            pass
+    idx_res = get_electricity_usd_per_kwh_from_index(country)
+    result = {
+        "electricity_usd_kwh": idx_res.get("electricity_usd_kwh"),
+        "electricity_source": f"{GPP_BASE}/electricity_prices/",
+        "ts": now.isoformat()
+    }
+    if result.get("electricity_usd_kwh") is not None:
+        cache[key] = result
+        _save_cache(cache)
+    return result
+# --------------- Combined USD prices ---------------
+
+def get_prices_usd(country: str) -> dict:
+    cache = _load_cache()
+    now = datetime.utcnow()
+    key = f"prices_usd:{country}"
+    if key in cache:
+        try:
+            fresh = now - datetime.fromisoformat(cache[key]["ts"]) < timedelta(days=7)
+            cached = cache[key]
+            has_all = cached.get('gasoline_usd_l') is not None and cached.get('electricity_usd_kwh') is not None
+            if fresh and has_all:
+                return cached
+        except Exception:
+            pass
+    gas = get_gasoline_usd_per_l(country)
+    elec = get_electricity_usd_per_kwh(country)
+    merged = {"country": country, **gas, **elec, "ts": now.isoformat()}
+    if merged.get('gasoline_usd_l') is not None and merged.get('electricity_usd_kwh') is not None:
+        cache[key] = merged
+        _save_cache(cache)
+    return merged
+# --------------- Vehicle DB (CSV/Excel) ---------------
+WLTP_RE = re.compile(r"(?P<val>\d+(?:[.,]\d+)?)\s*(?P<unit>kWh|l)\s*/\s*100\s*km", re.IGNORECASE)
+# Canonical vehicle columns (English)
+COL_BRAND = "Brand"
+COL_MODEL = "Model"
+COL_VERSION = "Version"
+COL_FUEL = "Fuel type"
+COL_WLTP = "WLTP consumption"
+# Accept Spanish or English headers
+ALIAS_MAP = {
+    COL_BRAND: {"marca", "brand"},
+    COL_MODEL: {"modelo", "model"},
+    COL_VERSION: {"versión", "version", "trim"},
+    COL_FUEL: {"tipo de combustible", "combustible", "fuel", "fuel type", "powertrain"},
+    COL_WLTP: {"consumo wltp", "wltp", "wltp consumption"},
+}
+# Numeric WLTP columns
+NUMERIC_WLTP_L_COLS = {
+    "Consumo_ Comubustible_Mixto_WLTP",
+    "Consumo_ Combustible_Mixto_WLTP",
+    "WLTP_fuel_consumption_l_100km",
+}
+NUMERIC_WLTP_KWH_COLS = {
+    "Consumo_Electrico_WLTP",
+    "WLTP_electric_consumption_kWh_100km",
+}
+
+def _auto_detect_db_file() -> str | None:
+    for cand in DEFAULT_DB_CANDIDATES:
+        if os.path.exists(cand):
+            return cand
+    return None
+
+def _read_any_table(path: str) -> pd.DataFrame:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xls"):
+        engine = "openpyxl" if ext == ".xlsx" else "xlrd"
+        return pd.read_excel(path, engine=engine)
+    else:
+        try:
+            return pd.read_csv(path)
+        except Exception:
+            return pd.read_csv(path, sep=";")
+
+def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    normalized = {normalize_ws(c).strip(): c for c in df.columns}
+    def find_col(canon: str) -> str | None:
+        for raw in df.columns:
+            if normalize_ws(raw) == canon:
+                return raw
+        canon_l = canon.lower()
+        aliases = {canon_l} | {a.lower() for a in ALIAS_MAP.get(canon, set())}
+        for norm, raw in normalized.items():
+            if norm.lower() in aliases:
+                return raw
+        return None
+    brand = find_col(COL_BRAND)
+    model = find_col(COL_MODEL)
+    version = find_col(COL_VERSION)
+    fuel = find_col(COL_FUEL)
+    wltp = find_col(COL_WLTP)
+    cols = {}
+    if brand: cols[COL_BRAND] = df[brand]
+    if model: cols[COL_MODEL] = df[model]
+    if version: cols[COL_VERSION] = df[version]
+    if fuel: cols[COL_FUEL] = df[fuel]
+    if wltp: cols[COL_WLTP] = df[wltp]
+    out = pd.DataFrame(cols)
+    for c in [COL_BRAND, COL_MODEL, COL_VERSION, COL_FUEL, COL_WLTP]:
+        if c in out.columns:
+            out[c] = out[c].astype(str).apply(lambda x: None if strip_accents_lower(x) in {"nan", "none", "", "null"} else x)
+    needs_wltp = False
+    if COL_WLTP not in out.columns:
+        needs_wltp = True
+        out[COL_WLTP] = None
+    else:
+        def _invalid_wltp(x: str) -> bool:
+            if not x:
+                return True
+            return WLTP_RE.search(str(x)) is None
+        invalid_mask = out[COL_WLTP].map(_invalid_wltp)
+        needs_wltp = invalid_mask.any()
+    if needs_wltp and ((NUMERIC_WLTP_L_COLS | NUMERIC_WLTP_KWH_COLS) & set(df.columns)):
+        l_series = None
+        for c in NUMERIC_WLTP_L_COLS:
+            if c in df.columns:
+                l_series = pd.to_numeric(df[c], errors='coerce')
+                break
+        kwh_series = None
+        for c in NUMERIC_WLTP_KWH_COLS:
+            if c in df.columns:
+                kwh_series = pd.to_numeric(df[c], errors='coerce')
+                break
+        def make_wltp(i):
+            k = kwh_series.iloc[i] if kwh_series is not None and i < len(kwh_series) else None
+            l = l_series.iloc[i] if l_series is not None and i < len(l_series) else None
+            if pd.notna(k) and k > 0:
+                return f"{round(float(k), 3)} kWh/100km"
+            if pd.notna(l) and l > 0:
+                return f"{round(float(l), 3)} l/100km"
+            return None
+        gen = [make_wltp(i) for i in range(len(df))]
+        if COL_WLTP in out.columns:
+            out[COL_WLTP] = out[COL_WLTP].where(out[COL_WLTP].map(lambda x: WLTP_RE.search(str(x)) is not None if x else False), gen)
+        else:
+            out[COL_WLTP] = gen
+    req = [COL_BRAND, COL_MODEL, COL_VERSION, COL_WLTP]
+    for c in req:
+        if c not in out.columns:
+            out[c] = None
+    out = out.dropna(subset=req, how='any')
+    for c in [COL_BRAND, COL_MODEL, COL_VERSION, COL_FUEL, COL_WLTP]:
+        if c in out.columns:
+            out[c] = out[c].map(lambda x: normalize_ws(x) if isinstance(x, str) else x)
+    return out
+
+def load_data(path: str | None = None) -> pd.DataFrame:
+    db_path = path or _auto_detect_db_file()
+    if db_path is None:
+        logging.info("No default vehicle database found. The UI will prompt to load one.")
+        return pd.DataFrame()
+    try:
+        raw = _read_any_table(db_path)
+        df = _normalize_columns(raw)
+        if df.empty:
+            messagebox.showwarning(APP_NAME, "The vehicle database is empty or lacks the expected columns.")
+        return df
+    except Exception as e:
+        messagebox.showerror(APP_NAME, f"Could not load the vehicle database:\n{e}")
+        return pd.DataFrame()
+# --------------- WLTP & calculation ---------------
+
+def parse_wltp_value(text: str):
+    m = WLTP_RE.search(normalize_ws(text))
+    if not m:
+        return None, None
+    return float(m.group('val').replace(',', '.')), m.group('unit')
+
+def calculate_cost_usd(wltp_text: str, fuel_type: str, km: int, prices_usd: dict,
+                        override_gasoline_usd: float | None = None,
+                        override_electricity_usd: float | None = None):
+    val, unit = parse_wltp_value(wltp_text)
+    if val is None:
+        return None
+    if unit.lower() == 'l':
+        price = override_gasoline_usd if override_gasoline_usd is not None else prices_usd.get('gasoline_usd_l')
+    else:
+        price = override_electricity_usd if override_electricity_usd is not None else prices_usd.get('electricity_usd_kwh')
+    if not price:
+        return None
+    return round((val * km / 100.0) * float(price), 2)
+# English keys for matrix rows
+COL_KM = "Annual km"
+COL_COST_A = "Cost A (USD/year)"
+COL_COST_B = "Cost B (USD/year)"
+COL_DIFF_AB = "Difference B-A (USD)"
+COL_DIFF_MONTHLY = "Monthly Difference (B-A)"
+
+def build_comparison_rows(df, a_sel, b_sel, prices_usd, overrides=None):
+    brand1, model1, version1 = a_sel['brand'], a_sel['model'], a_sel['version']
+    brand2, model2, version2 = b_sel['brand'], b_sel['model'], b_sel['version']
+    car1 = df[(df[COL_BRAND] == brand1) & (df[COL_MODEL] == model1) & (df[COL_VERSION] == version1)]
+    car2 = df[(df[COL_BRAND] == brand2) & (df[COL_MODEL] == model2) & (df[COL_VERSION] == version2)]
+    if car1.empty or car2.empty:
+        return None, None
+    wltp1 = car1.iloc[0][COL_WLTP]
+    fuel1 = car1.iloc[0].get(COL_FUEL, "")
+    wltp2 = car2.iloc[0][COL_WLTP]
+    fuel2 = car2.iloc[0].get(COL_FUEL, "")
+    kms = [10000, 15000, 20000, 25000]
+    rows = []
+    for k in kms:
+        c1 = calculate_cost_usd(wltp1, fuel1, k, prices_usd,
+                                overrides.get('gasoline_usd') if overrides else None,
+                                overrides.get('electricity_usd') if overrides else None)
+        c2 = calculate_cost_usd(wltp2, fuel2, k, prices_usd,
+                                overrides.get('gasoline_usd') if overrides else None,
+                                overrides.get('electricity_usd') if overrides else None)
+        if c1 is None or c2 is None:
+            continue
+        annual_diff = round(c2 - c1, 2)
+        monthly_diff = round(annual_diff / 12.0, 2)
+        rows.append({
+            COL_KM: k,
+            COL_COST_A: c1,
+            COL_COST_B: c2,
+            COL_DIFF_AB: annual_diff,
+            COL_DIFF_MONTHLY: monthly_diff
+        })
+    return rows, {"A": (wltp1, fuel1), "B": (wltp2, fuel2)}
+# ---------------- UI ----------------
+class CarComparatorApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_NAME)
+        # Adjusted size so bottom buttons remain visible
+        self.root.geometry("1160x780")
+        self.country_var = tk.StringVar(value="Spain")
+        self.override_gas_var = tk.StringVar()
+        self.override_elec_var = tk.StringVar()
+        self.df = load_data()
+        self.prices_usd = {"gasoline_usd_l": None, "electricity_usd_kwh": None,
+                           "gasoline_source": None, "electricity_source": None}
+        # NEW: load logo images once
+        self._init_logo()
+        # Order: Header -> Selectors -> Matrix -> Actions (bottom)
+        self._build_header()
+        self._build_selectors()
+        self._build_matrix()
+        self._build_actions()  # now without charts, buttons stay visible
+        self._load_prices()
+
+    # -------- Logo helpers
+    def _init_logo(self):
+        self.logo_small = None
+        self.logo_medium = None
+        self.logo_large = None
+        logo_path = os.path.join(os.getcwd(), 'logo.png')
+        if Image is None or ImageTk is None:
+            return
+        if not os.path.exists(logo_path):
+            logging.info("logo.png not found; UI will render without logos.")
+            return
+        try:
+            img = Image.open(logo_path).convert('RGBA')
+            def _photo(h):
+                # keep aspect ratio by height
+                w = int(round(img.width * (h / img.height)))
+                resized = img.resize((w, int(h)), Image.LANCZOS)
+                return ImageTk.PhotoImage(resized)
+            self.logo_small = _photo(22)   # header row (compact)
+            self.logo_medium = _photo(28)  # selectors / matrix title bar
+            self.logo_large = _photo(24)   # actions bar
+        except Exception as e:
+            logging.warning("Could not load logo.png: %s", e)
+            self.logo_small = self.logo_medium = self.logo_large = None
+
+    # -------- Header
+    def _build_header(self):
+        frame = ttk.LabelFrame(self.root, text="Energy prices (USD only)")
+        frame.pack(fill="x", padx=10, pady=6)
+        ttk.Label(frame, text="Country:").grid(row=0, column=0, padx=5, pady=5, sticky="e")
+        self.country_combo = ttk.Combobox(frame, textvariable=self.country_var,
+                                          values=sorted(COUNTRIES_EN), width=34, state='readonly')
+        self.country_combo.grid(row=0, column=1, padx=5, pady=5, sticky="w")
+        ttk.Button(frame, text="Update prices", command=self._load_prices).grid(row=0, column=2, padx=5, pady=5)
+        self.lbl_gas = ttk.Label(frame, text="Gasoline: — USD/l")
+        self.lbl_gas.grid(row=0, column=3, padx=10, sticky="w")
+        self.lbl_elec = ttk.Label(frame, text="Electricity: — USD/kWh")
+        self.lbl_elec.grid(row=0, column=4, padx=10, sticky="w")
+        ttk.Label(frame, text="Override gasoline (USD/l):").grid(row=1, column=0, padx=5, pady=5, sticky="e")
+        ttk.Entry(frame, textvariable=self.override_gas_var, width=10).grid(row=1, column=1, padx=5, pady=5, sticky="w")
+        ttk.Label(frame, text="Override electricity (USD/kWh):").grid(row=1, column=2, padx=5, pady=5, sticky="e")
+        ttk.Entry(frame, textvariable=self.override_elec_var, width=10).grid(row=1, column=3, padx=5, pady=5, sticky="w")
+        # Progress bar for async price loading
+        self.pbar = ttk.Progressbar(frame, mode="indeterminate", length=140)
+        self.pbar.grid(row=0, column=5, padx=5)
+        # NEW: logo at header right (place where red mark likely was)
+        if self.logo_small is not None:
+            self.header_logo = ttk.Label(frame, image=self.logo_small)
+            self.header_logo.image = self.logo_small  # keep ref
+            self.header_logo.grid(row=0, column=6, padx=(4,6), sticky="w")
+
+    # -------- Selectors
+    def _build_selectors(self):
+        frame = ttk.LabelFrame(self.root, text="Vehicle selection")
+        frame.pack(fill="x", padx=10, pady=6)
+        ttk.Label(frame, text="Vehicle A").grid(row=0, column=0, columnspan=2)
+        ttk.Label(frame, text="Vehicle B").grid(row=0, column=2, columnspan=2)
+        # A controls
+        ttk.Label(frame, text="Brand").grid(row=1, column=0, sticky="e")
+        self.brand_a = ttk.Combobox(frame, values=self._list_brands(), width=22)
+        self.brand_a.grid(row=1, column=1, padx=5, pady=2)
+        ttk.Label(frame, text="Model").grid(row=2, column=0, sticky="e")
+        self.model_a = ttk.Combobox(frame, width=22)
+        self.model_a.grid(row=2, column=1, padx=5, pady=2)
+        ttk.Label(frame, text="Version").grid(row=3, column=0, sticky="e")
+        self.version_a = ttk.Combobox(frame, width=44)
+        self.version_a.grid(row=3, column=1, padx=5, pady=2)
+        self.lbl_wltp_a = ttk.Label(frame, text="WLTP consumption: —")
+        self.lbl_wltp_a.grid(row=4, column=0, columnspan=2, sticky="w", padx=5)
+        # B controls
+        ttk.Label(frame, text="Brand").grid(row=1, column=2, sticky="e")
+        self.brand_b = ttk.Combobox(frame, values=self._list_brands(), width=22)
+        self.brand_b.grid(row=1, column=3, padx=5, pady=2)
+        ttk.Label(frame, text="Model").grid(row=2, column=2, sticky="e")
+        self.model_b = ttk.Combobox(frame, width=22)
+        self.model_b.grid(row=2, column=3, padx=5, pady=2)
+        ttk.Label(frame, text="Version").grid(row=3, column=2, sticky="e")
+        self.version_b = ttk.Combobox(frame, width=44)
+        self.version_b.grid(row=3, column=3, padx=5, pady=2)
+        self.lbl_wltp_b = ttk.Label(frame, text="WLTP consumption: —")
+        self.lbl_wltp_b.grid(row=4, column=2, columnspan=2, sticky="w", padx=5)
+        # NEW: logo at selectors top-right
+        if self.logo_medium is not None:
+            self.sel_logo = ttk.Label(frame, image=self.logo_medium)
+            self.sel_logo.image = self.logo_medium
+            self.sel_logo.grid(row=0, column=4, padx=6, pady=2, sticky="e")
+
+        # Bindings
+        self.brand_a.bind("<<ComboboxSelected>>", lambda e: self._update_models(self.brand_a.get(), self.model_a))
+        self.model_a.bind("<<ComboboxSelected>>", lambda e: self._update_versions(self.brand_a.get(), self.model_a.get(), self.version_a, side='A'))
+        self.version_a.bind("<<ComboboxSelected>>", lambda e: self._update_wltp_label(side='A'))
+        self.brand_b.bind("<<ComboboxSelected>>", lambda e: self._update_models(self.brand_b.get(), self.model_b))
+        self.model_b.bind("<<ComboboxSelected>>", lambda e: self._update_versions(self.brand_b.get(), self.model_b.get(), self.version_b, side='B'))
+        self.version_b.bind("<<ComboboxSelected>>", lambda e: self._update_wltp_label(side='B'))
+
+    # -------- Matrix
+    def _build_matrix(self):
+        frame = ttk.LabelFrame(self.root, text="Comparison matrix (USD/year)")
+        frame.pack(fill="both", expand=True, padx=10, pady=6)
+        # NEW: small header bar with logo at top-right
+        if self.logo_medium is not None:
+            topbar = ttk.Frame(frame)
+            topbar.pack(fill='x')
+            self.mat_logo = ttk.Label(topbar, image=self.logo_medium)
+            self.mat_logo.image = self.logo_medium
+            self.mat_logo.pack(side='right', padx=6, pady=(4,2))
+        cols = (COL_KM, COL_COST_A, COL_COST_B, COL_DIFF_AB, COL_DIFF_MONTHLY)
+        self.tree = ttk.Treeview(frame, columns=cols, show="headings")
+        for c in cols:
+            self.tree.heading(c, text=c)
+        self.tree.column(COL_KM, width=110, anchor="center")
+        self.tree.column(COL_DIFF_MONTHLY, width=200, anchor="center")
+        for c in [COL_COST_A, COL_COST_B, COL_DIFF_AB]:
+            self.tree.column(c, width=180, anchor="center")
+        self.tree.pack(fill="both", expand=True)
+        self.summary_label = ttk.Label(frame, text="")
+        self.summary_label.pack(anchor="w", padx=5, pady=4)
+
+    # -------- Actions (bottom)
+    def _build_actions(self):
+        frame = ttk.Frame(self.root)
+        frame.pack(side="bottom", fill="x", padx=10, pady=10)
+        ttk.Button(frame, text="Compare", command=self._cmd_compare).pack(side="left")
+        ttk.Button(frame, text="Export to Excel...", command=self._cmd_export_excel).pack(side="left", padx=8)
+        ttk.Button(frame, text="Load vehicle database (CSV/Excel)...", command=self._cmd_load_table).pack(side="left", padx=8)
+        # NEW: logo pinned at bottom-right
+        if self.logo_large is not None:
+            self.bottom_logo = ttk.Label(frame, image=self.logo_large)
+            self.bottom_logo.image = self.logo_large
+            self.bottom_logo.pack(side='right')
+
+    # -------- Helpers for vehicle data
+    def _list_brands(self):
+        if self.df.empty:
+            return []
+        return sorted(self.df[COL_BRAND].dropna().unique().tolist())
+
+    def _update_models(self, brand, model_combo):
+        self._clear_wltp_labels()  # reset WLTP when brand changes
+        if self.df.empty or not brand:
+            model_combo["values"] = []
+            model_combo.set("")
+            return
+        models = sorted(self.df[self.df[COL_BRAND] == brand][COL_MODEL].dropna().unique().tolist())
+        model_combo["values"] = models
+        model_combo.set("")
+
+    def _update_versions(self, brand, model, version_combo, side=None):
+        self._clear_wltp_labels(side)  # reset WLTP when model changes
+        if self.df.empty or not (brand and model):
+            version_combo["values"] = []
+            version_combo.set("")
+            return
+        mask = (self.df[COL_BRAND] == brand) & (self.df[COL_MODEL] == model)
+        versions = sorted(self.df[mask][COL_VERSION].dropna().unique().tolist())
+        version_combo["values"] = versions
+        version_combo.set("")
+
+    def _clear_wltp_labels(self, side=None):
+        if side in (None, 'A'):
+            self.lbl_wltp_a.configure(text="WLTP consumption: —")
+        if side in (None, 'B'):
+            self.lbl_wltp_b.configure(text="WLTP consumption: —")
+
+    def _update_wltp_label(self, side: str):
+        if self.df.empty:
+            return
+        if side == 'A':
+            brand, model, version = self.brand_a.get(), self.model_a.get(), self.version_a.get()
+            lbl = self.lbl_wltp_a
+        else:
+            brand, model, version = self.brand_b.get(), self.model_b.get(), self.version_b.get()
+            lbl = self.lbl_wltp_b
+        if not (brand and model and version):
+            lbl.configure(text="WLTP consumption: —")
+            return
+        mask = (
+            (self.df[COL_BRAND] == brand) &
+            (self.df[COL_MODEL] == model) &
+            (self.df[COL_VERSION] == version)
+        )
+        if not mask.any():
+            lbl.configure(text="WLTP consumption: —")
+            return
+        wltp = self.df.loc[mask, COL_WLTP].iloc[0]
+        lbl.configure(text=f"WLTP consumption: {wltp}")
+
+    # -------- Prices load (async, non-blocking)
+    def _load_prices(self):
+        self.pbar.start(12)
+        self.lbl_gas.configure(text="Gasoline: …")
+        self.lbl_elec.configure(text="Electricity: …")
+        threading.Thread(target=self._load_prices_worker, daemon=True).start()
+
+    def _load_prices_worker(self):
+        country = self.country_var.get().strip() or "Spain"
+        prices = get_prices_usd(country)
+        self.root.after(0, lambda: self._apply_prices(prices))
+
+    def _apply_prices(self, prices):
+        self.pbar.stop()
+        self.prices_usd.update(prices or {})
+        gas = self.prices_usd.get("gasoline_usd_l")
+        elec = self.prices_usd.get("electricity_usd_kwh")
+        self.lbl_gas.configure(text=f"Gasoline: {gas if gas is not None else '—'} USD/l")
+        self.lbl_elec.configure(text=f"Electricity: {elec if elec is not None else '—'} USD/kWh")
+
+    # -------- Actions impl
+    def _cmd_compare(self):
+        if self.df.empty:
+            messagebox.showwarning(APP_NAME, "No data. Load a cars CSV/Excel first.")
+            return
+        a = {"brand": self.brand_a.get(), "model": self.model_a.get(), "version": self.version_a.get()}
+        b = {"brand": self.brand_b.get(), "model": self.model_b.get(), "version": self.version_b.get()}
+        if not all(a.values()) or not all(b.values()):
+            messagebox.showwarning(APP_NAME, "Please select brand, model and version for both A and B.")
+            return
+        overrides = {}
+        try:
+            if self.override_gas_var.get().strip():
+                overrides['gasoline_usd'] = float(self.override_gas_var.get().replace(',', '.'))
+        except Exception:
+            messagebox.showwarning(APP_NAME, "Invalid gasoline override.")
+            return
+        try:
+            if self.override_elec_var.get().strip():
+                overrides['electricity_usd'] = float(self.override_elec_var.get().replace(',', '.'))
+        except Exception:
+            messagebox.showwarning(APP_NAME, "Invalid electricity override.")
+            return
+        rows, meta_cons = build_comparison_rows(self.df, a, b, self.prices_usd, overrides=overrides)
+        for it in self.tree.get_children():
+            self.tree.delete(it)
+        if not rows:
+            messagebox.showinfo(APP_NAME, "Could not build the matrix (check prices and WLTP values).")
+            return
+        for r in rows:
+            self.tree.insert('', 'end', values=(r[COL_KM], r[COL_COST_A], r[COL_COST_B], r[COL_DIFF_AB], r[COL_DIFF_MONTHLY]))
+        (cons_a, fuel_a) = meta_cons["A"]
+        (cons_b, fuel_b) = meta_cons["B"]
+        diff_20000 = next((x[COL_DIFF_AB] for x in rows if x[COL_KM] == 20000), rows[-1][COL_DIFF_AB])
+        self.summary_label.configure(text=(
+            f"A: {a['brand']} {a['model']} {a['version']} {fuel_a} WLTP {cons_a} "
+            f"B: {b['brand']} {b['model']} {b['version']} {fuel_b} WLTP {cons_b} "
+            f"Δ (20,000 km): {diff_20000} USD"
+        ))
+
+    def _cmd_export_excel(self):
+        rows = []
+        for item in self.tree.get_children():
+            vals = self.tree.item(item, 'values')
+            rows.append({
+                COL_KM: int(vals[0]),
+                COL_COST_A: float(vals[1]),
+                COL_COST_B: float(vals[2]),
+                COL_DIFF_AB: float(vals[3]),
+                COL_DIFF_MONTHLY: float(vals[4])
+            })
+        if not rows:
+            messagebox.showwarning(APP_NAME, "No data in the matrix to export.")
+            return
+        a = {"brand": self.brand_a.get(), "model": self.model_a.get(), "version": self.version_a.get()}
+        b = {"brand": self.brand_b.get(), "model": self.model_b.get(), "version": self.version_b.get()}
+        meta = {
+            "Vehicle A": f"{a['brand']} {a['model']} {a['version']}",
+            "Vehicle B": f"{b['brand']} {b['model']} {b['version']}",
+            "Gasoline (USD/l)": self.prices_usd.get('gasoline_usd_l'),
+            "Electricity (USD/kWh)": self.prices_usd.get('electricity_usd_kwh'),
+            "Gasoline source": self.prices_usd.get("gasoline_source"),
+            "Electricity source": self.prices_usd.get("electricity_source"),
+            "Generated": datetime.now().strftime("%Y-%m-%d %H:%M")
+        }
+        out = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[["Excel", "*.xlsx"]], title="Save Excel")
+        if not out:
+            return
+        try:
+            with pd.ExcelWriter(out, engine="openpyxl") as writer:
+                pd.DataFrame(rows).to_excel(writer, index=False, sheet_name="Comparison")
+                pd.DataFrame.from_dict(meta, orient="index", columns=["Value"]).to_excel(writer, sheet_name="Summary")
+            messagebox.showinfo(APP_NAME, f"Exported to {out}")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Excel export error: {e}")
+
+    def _cmd_load_table(self):
+        file_path = filedialog.askopenfilename(
+            title="Select vehicle database (CSV/Excel)",
+            filetypes=[("CSV/Excel", "*.csv *.xlsx *.xls"), ("CSV", "*.csv"), ("Excel", "*.xlsx *.xls")]
+        )
+        if not file_path:
+            return
+        try:
+            raw = _read_any_table(file_path)
+            df = _normalize_columns(raw)
+            req_cols = [COL_BRAND, COL_MODEL, COL_VERSION, COL_WLTP]
+            if not all(col in df.columns for col in req_cols):
+                messagebox.showerror(APP_NAME, "The file does not contain the minimum columns:\n" + ", ".join(req_cols))
+                return
+            self.df = df
+            self.brand_a["values"] = self._list_brands()
+            self.brand_b["values"] = self._list_brands()
+            self.model_a["values"] = []
+            self.model_b["values"] = []
+            self.version_a["values"] = []
+            self.version_b["values"] = []
+            self._clear_wltp_labels()
+            messagebox.showinfo(APP_NAME, f"Database loaded from:\n{file_path}")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Could not load the file:\n{e}")
+
+# --------------- Main ---------------
+if __name__ == "__main__":
+    root = tk.Tk()
+    # Dark theme via sv_ttk if available
+    try:
+        import sv_ttk  # pip install sv-ttk
+        sv_ttk.set_theme("dark")
+    except Exception:
+        pass  # graceful fallback to system theme
+    app = CarComparatorApp(root)
+    root.mainloop()
+
+# Utility: purge cached entries for a country (debug)
+
+def purge_price_cache(country: str):
+    cache = _load_cache()
+    keys = [f'elec_idx_usd:{country}', f'elec_usd:{country}', f'prices_usd:{country}']
+    changed = False
+    for k in keys:
+        if k in cache:
+            cache.pop(k)
+            changed = True
+    if changed:
+        _save_cache(cache)
+    return changed
